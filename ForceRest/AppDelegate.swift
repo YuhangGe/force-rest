@@ -9,20 +9,17 @@
 import Cocoa
 import CoreGraphics
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    // MARK: - State
+    // Temporary on-device verification. Set to nil to restore scheduled breaks.
+    private let launchTestDuration: Int? = nil
 
-    private enum AppState {
-        case working
-        case resting(secondsRemaining: Int)
-    }
-
-    private var state: AppState = .working
+    private var schedule = RestSchedule()
     private var timer: Timer?
-    private var displayContext: CGContext?
+    private var keyMonitor: Any?
+    private let display = DisplayCapture()
     private var screenSize: CGSize = .zero
-    private var lastRestedMinute: Int?
 
     // MARK: - NSApplicationDelegate
 
@@ -36,104 +33,109 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                        selector: #selector(receiveWake),
                        name: NSWorkspace.didWakeNotification,
                        object: nil)
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let isEscape = event.type == .keyDown && event.keyCode == 53
+            // AppKit calls local event monitors on the main thread.
+            let consumed = MainActor.assumeIsolated {
+                guard let self,
+                      let remaining = self.schedule.secondsRemaining(at: ProcessInfo.processInfo.systemUptime)
+                else { return false }
+                if isEscape {
+                    self.display.revealContents()
+                    self.updateRest(remaining)
+                }
+                // Consume Esc as well as other keys throughout the break.
+                return true
+            }
+            return consumed ? nil : event
+        }
+        if let duration = launchTestDuration, !beginRest(duration: duration) {
+            NSApp.terminate(nil)
+            return
+        }
         startTimer()
-        
-//        gotoRest()
-//        updateRest(150)
-//        state = .resting(secondsRemaining: 150)
-//        updateRest(3)
-//        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-//            self?.updateRest(1)
-//        }
-//        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-//            self?.gotoWork()
-//        }
-//        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
-//            exit(0)
-//        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        gotoWork()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     // MARK: - Sleep / Wake
 
     @objc private func receiveSleep() {
-        if case .resting = state {
-            gotoWork()
-        }
+        gotoWork()
         timer?.invalidate()
+        timer = nil
     }
 
     @objc private func receiveWake() {
-        if case .resting = state {
-            gotoWork()
-        }
+        gotoWork()
         startTimer()
     }
 
     // MARK: - Timer
 
     private func startTimer() {
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.handleTimer()
+        timer?.invalidate()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            // This timer is only installed on the main run loop.
+            MainActor.assumeIsolated {
+                self?.handleTimer()
+            }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
     }
 
     private func handleTimer() {
-        if case .resting(let seconds) = state {
-            let remaining = seconds - 1
-            if remaining <= 0 {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        if let remaining = schedule.secondsRemaining(at: uptime) {
+            if remaining == 0 {
                 gotoWork()
+                if launchTestDuration != nil {
+                    NSApp.terminate(nil)
+                }
             } else {
-                state = .resting(secondsRemaining: remaining)
                 updateRest(remaining)
             }
             return
         }
-       
-//        NSLog("xxx handle timer")
-        let minute = Calendar.current.component(.minute, from: Date())
-        guard minute != lastRestedMinute else { return }
-        let duration: Int
-        switch minute {
-        case 57:
-            duration = 180  // 3 minutes at X:57
-        case 15, 45:
-            duration = 30   // 30 seconds at X:15 and X:45
-        case 28:
-            duration = 120  // 2 minutes at X:28
-        default:
+
+        // Do not fall through to the regular schedule if sleep interrupted the test.
+        guard launchTestDuration == nil else {
+            NSApp.terminate(nil)
             return
         }
-        lastRestedMinute = minute
-        state = .resting(secondsRemaining: duration)
-        gotoRest()
+        guard let duration = schedule.durationDue(at: Date()) else { return }
+        _ = beginRest(duration: duration)
+    }
+
+    private func beginRest(duration: Int) -> Bool {
+        guard display.capture() else { return false }
+        screenSize = display.screenSize
+        schedule.begin(at: Date(), uptime: ProcessInfo.processInfo.systemUptime, duration: duration)
         updateRest(duration)
+        return true
     }
 
     // MARK: - Rest / Work
 
-    private func gotoRest() {
-        guard CGCaptureAllDisplays() == .success else { return }
-        guard let ctx = CGDisplayGetDrawingContext(CGMainDisplayID()) else { return }
-        displayContext = ctx
-        screenSize = CGDisplayBounds(CGMainDisplayID()).size
-//        NSLog("display context: \(displayContext == nil), screenSize: \(screenSize)")
-    }
-
     private func gotoWork() {
-//        NSLog("goto work")
-        state = .working
-        CGReleaseAllDisplays()
-        displayContext = nil
+        schedule.end()
+        display.release()
         screenSize = .zero
     }
 
     // MARK: - Display Update
 
     private func updateRest(_ seconds: Int) {
-//        NSLog("try update rest \(seconds), \(displayContext == nil)")
-        guard let ctx = displayContext else { return }
-        
-//        NSLog("try render rest \(seconds)")
+        guard let ctx = display.context else { return }
         let minutes = seconds / 60
         let secs = seconds % 60
         let countdownText = String(format: "%02d:%02d", minutes, secs)
@@ -147,30 +149,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         ctx.setAllowsFontSubpixelQuantization(true)
         ctx.setShouldSubpixelQuantizeFonts(true)
-        // Clear screen and fill black background for readability
-        ctx.clear(CGRect(origin: .zero, size: screenSize))
-//        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
-//        ctx.fill(CGRect(origin: .zero, size: screenSize))
+        // Paint every captured display before drawing the main countdown.
+        display.drawBackgrounds()
 
-        // White text via kCTForegroundColorFromContextAttributeName
+        // Text uses the context fill color.
         ctx.setFillColor(red: 0xD3/255.0, green: 0x20/255.0, blue: 0x29/255.0, alpha: 0.8)
 
-        
-
-        // White glow shadow for text readability
-//        ctx.setShadow(offset: .zero, blur: 1, color: CGColor(red: 1, green: 1, blue: 1, alpha: 1))
 
         // System fonts
-        let hintFont = CTFontCreateUIFontForLanguage(.system, 26, nil)
-        let countdownFont = CTFontCreateUIFontForLanguage(.system, 76, nil)
+        guard let hintFont = CTFontCreateUIFontForLanguage(.system, 26, nil),
+              let countdownFont = CTFontCreateUIFontForLanguage(.system, 76, nil)
+        else { return }
 
         // Build attributed strings
         let hintAttrs: [CFString: Any] = [
-            kCTFontAttributeName: hintFont!,
+            kCTFontAttributeName: hintFont,
             kCTForegroundColorFromContextAttributeName: true,
         ]
         let countdownAttrs: [CFString: Any] = [
-            kCTFontAttributeName: countdownFont!,
+            kCTFontAttributeName: countdownFont,
             kCTForegroundColorFromContextAttributeName: true,
         ]
         guard let hintAttrStr = CFAttributedStringCreate(nil, hintText as CFString, hintAttrs as CFDictionary)
@@ -200,7 +197,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             charAscents[i] = ascent
             charDescents[i] = descent
         }
-        
+
         // ── Layout ──────────────────────────────────────────────
         // Anchors are px from bottom-right corner; tweak freely.
         let anchorX = screenSize.width - 200
@@ -208,7 +205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let digitSlotWidth: CGFloat = 48   // spacing between adjacent digits
         let colonGap: CGFloat = 40         // spacing between colon and adjacent digit
 
-        // Hint: center-aligned at (screenWidth-200, 100)
+        // Hint: centered above the countdown.
         let hintVisualCenterY: CGFloat = 200
         let hintBaselineY = hintVisualCenterY - (hintAscent - hintDescent) / 2
         ctx.textPosition = CGPoint(
