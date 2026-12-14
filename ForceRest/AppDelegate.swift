@@ -12,10 +12,7 @@ import CoreGraphics
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
 
-    // Temporary on-device verification. Set to nil to restore scheduled breaks.
-    private let launchTestDuration: Int? = nil
-
-    private var schedule = RestSchedule()
+    private var schedule = RestSchedule(rules: .load())
     private var timer: Timer?
     private var keyMonitor: Any?
     private let display = DisplayCapture()
@@ -48,10 +45,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return true
             }
             return consumed ? nil : event
-        }
-        if let duration = launchTestDuration, !beginRest(duration: duration) {
-            NSApp.terminate(nil)
-            return
         }
         startTimer()
     }
@@ -96,32 +89,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func handleTimer() {
         let uptime = ProcessInfo.processInfo.systemUptime
         if let remaining = schedule.secondsRemaining(at: uptime) {
-            if remaining == 0 {
-                gotoWork()
-                if launchTestDuration != nil {
-                    NSApp.terminate(nil)
-                }
-            } else {
+            if remaining > 0 {
                 updateRest(remaining)
+                return
             }
-            return
+            gotoWork()
         }
 
-        // Do not fall through to the regular schedule if sleep interrupted the test.
-        guard launchTestDuration == nil else {
-            NSApp.terminate(nil)
-            return
-        }
-        guard let duration = schedule.durationDue(at: Date()) else { return }
-        _ = beginRest(duration: duration)
-    }
-
-    private func beginRest(duration: Int) -> Bool {
-        guard display.capture() else { return false }
+        let now = Date()
+        guard let rest = schedule.due(at: now), display.capture() else { return }
         screenSize = display.screenSize
-        schedule.begin(at: Date(), uptime: ProcessInfo.processInfo.systemUptime, duration: duration)
-        updateRest(duration)
-        return true
+        schedule.begin(rest, at: now, uptime: uptime)
+        updateRest(schedule.secondsRemaining(at: uptime)!)
     }
 
     // MARK: - Rest / Work
@@ -135,11 +114,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Display Update
 
     private func updateRest(_ seconds: Int) {
-        guard let ctx = display.context else { return }
+        guard let ctx = display.context, let hintText = schedule.active?.message else { return }
         let minutes = seconds / 60
         let secs = seconds % 60
         let countdownText = String(format: "%02d:%02d", minutes, secs)
-        let hintText = "～该休息下眼睛啦～"
 
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
@@ -179,8 +157,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var hintAscent: CGFloat = 0, hintDescent: CGFloat = 0, hintLeading: CGFloat = 0
         let hintWidth = CTLineGetTypographicBounds(hintLine, &hintAscent, &hintDescent, &hintLeading)
 
-        // Countdown format is always "MM:SS" — exactly 5 characters.
-        let charCount = 5
+        let charCount = countdownText.count
+        let colonIndex = charCount - 3
         var charLines: [CTLine] = []
         charLines.reserveCapacity(charCount)
         var charWidths = [CGFloat](repeating: 0, count: charCount)
@@ -209,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let hintVisualCenterY: CGFloat = 200
         let hintBaselineY = hintVisualCenterY - (hintAscent - hintDescent) / 2
         ctx.textPosition = CGPoint(
-            x: (anchorX - hintWidth / 2).rounded(),
+            x: max(0, min(anchorX - hintWidth / 2, screenSize.width - hintWidth)).rounded(),
             y: hintBaselineY.rounded()
         )
         CTLineDraw(hintLine, ctx)
@@ -217,16 +195,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Countdown: colon at anchor, digits left/right with separate gaps
         for (i, line) in charLines.enumerated() {
             let slotCenterX: CGFloat
-            if i == 2 {
+            if i == colonIndex {
                 slotCenterX = anchorX
-            } else if i < 2 {
-                slotCenterX = anchorX - colonGap - CGFloat(1 - i) * digitSlotWidth
+            } else if i < colonIndex {
+                slotCenterX = anchorX - colonGap - CGFloat(colonIndex - 1 - i) * digitSlotWidth
             } else {
-                slotCenterX = anchorX + colonGap + CGFloat(i - 3) * digitSlotWidth
+                slotCenterX = anchorX + colonGap + CGFloat(i - colonIndex - 1) * digitSlotWidth
             }
             let charX = slotCenterX - charWidths[i] / 2
             // Center each character vertically on anchorY; nudge colon up
-            let colonNudge: CGFloat = i == 2 ? 7 : 0
+            let colonNudge: CGFloat = i == colonIndex ? 7 : 0
             let visualCenterOffset = (charAscents[i] - charDescents[i]) / 2
             let charY = anchorY - visualCenterOffset + colonNudge
             ctx.textPosition = CGPoint(x: charX.rounded(), y: charY.rounded())

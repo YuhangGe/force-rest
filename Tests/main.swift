@@ -14,29 +14,80 @@ func date(_ value: String) -> Date {
 var calendar = Calendar(identifier: .gregorian)
 calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
 
-var schedule = RestSchedule()
-for (minute, duration) in [(15, 30), (28, 120), (45, 30), (57, 180)] {
-    let now = date("2026-10-22T10:\(minute):01+08:00")
-    expect(schedule.durationDue(at: now, calendar: calendar) == duration, "Scheduled duration")
+let testDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+defer { try? FileManager.default.removeItem(at: testDirectory) }
+let configDirectory = testDirectory.appendingPathComponent(".forcerest")
+let config = configDirectory.appendingPathComponent("config")
+try FileManager.default.createDirectory(at: configDirectory, withIntermediateDirectories: true)
+let rulesText = """
+    # 小时与每日规则的提前量不同
+    *:30 8 每小时 休息
+    21:30 3 该下班啦
+    *:00 5 正点
+    00:00 4 跨天
+    *:15:06 6 短休
+    """
+try rulesText.write(to: config, atomically: true, encoding: .utf8)
+let rules = RestRules.load(from: config)
+let preserved = try Data(contentsOf: config)
+expect(preserved == Data(rulesText.utf8), "Preserve valid custom configuration verbatim")
+var schedule = RestSchedule(rules: rules)
+@MainActor
+func check(_ timestamp: String, _ message: String?, _ remaining: Double = 0) {
+    let now = date(timestamp + "+08:00")
+    let due = schedule.due(at: now, calendar: calendar)
+    expect(due?.message == message, "Message at " + timestamp)
+    if let due {
+        expect(due.end.timeIntervalSince(now) == remaining, "Remaining window at " + timestamp)
+    }
 }
-expect(schedule.durationDue(at: date("2026-10-22T10:16:00+08:00"), calendar: calendar) == nil,
-       "No break outside scheduled minutes")
+check("2026-10-22T20:29:51", nil)
+check("2026-10-22T20:29:52", "每小时 休息", 8)
+check("2026-10-22T21:29:52", nil)
+check("2026-10-22T21:29:56", nil)
+check("2026-10-22T21:29:57", "该下班啦", 3)
+check("2026-10-22T21:29:59", "该下班啦", 1)
+check("2026-10-22T21:30:00", nil)
+check("2026-10-22T22:29:52", "每小时 休息", 8)
+check("2026-10-22T22:59:55", "正点", 5)
+check("2026-10-22T23:59:55", nil)
+check("2026-10-22T23:59:56", "跨天", 4)
+check("2026-10-23T21:29:57", "该下班啦", 3)
 
-let start = date("2026-10-22T10:15:01+08:00")
-schedule.begin(at: start, uptime: 100, duration: 30, calendar: calendar)
-expect(schedule.secondsRemaining(at: 100) == 30, "Initial countdown")
-expect(schedule.secondsRemaining(at: 100.2) == 30, "Round fractional seconds up")
-expect(schedule.secondsRemaining(at: 110) == 20, "Use elapsed time across missed callbacks")
-expect(schedule.secondsRemaining(at: 160) == 0, "Delayed callback observes expired break")
-expect(schedule.durationDue(at: start, calendar: calendar) == nil, "No nested break")
+let start = date("2026-10-22T10:15:00+08:00")
+let rest = schedule.due(at: start, calendar: calendar)!
+schedule.begin(rest, at: start.addingTimeInterval(0.25), uptime: 100)
+expect(schedule.secondsRemaining(at: 100) == 6, "Round fractional seconds up")
+expect(schedule.secondsRemaining(at: 104) == 2, "Missed callbacks use elapsed uptime")
+expect(schedule.secondsRemaining(at: 108) == 0, "Expired break")
+expect(schedule.due(at: start, calendar: calendar) == nil, "No nested break")
 schedule.end()
-expect(schedule.secondsRemaining(at: 160) == nil, "Ending a break clears deadline")
-expect(schedule.durationDue(at: start.addingTimeInterval(35), calendar: calendar) == nil,
-       "Do not repeat a short break in the same minute")
-expect(schedule.durationDue(at: start.addingTimeInterval(3600), calendar: calendar) == 30,
-       "Same minute next hour after sleep still triggers")
-expect(schedule.durationDue(at: start.addingTimeInterval(86400), calendar: calendar) == 30,
-       "Same minute next day still triggers")
+expect(schedule.secondsRemaining(at: 108) == nil, "Clear countdown")
+expect(schedule.due(at: start.addingTimeInterval(1), calendar: calendar) == nil,
+       "Do not repeat the same target after sleep")
+expect(schedule.due(at: start.addingTimeInterval(3600), calendar: calendar) != nil,
+       "Same target next hour triggers")
+
+// Recover the full on-disk configuration and use it in the same launch.
+try FileManager.default.removeItem(at: configDirectory)
+for contents: Data? in [nil, nil, Data(), Data("*:01 4 valid\ninvalid".utf8), Data([0xff])] {
+    // The first pass starts without a directory; the second starts without a file.
+    if let contents {
+        try contents.write(to: config)
+    } else if FileManager.default.fileExists(atPath: config.path) {
+        try FileManager.default.removeItem(at: config)
+    }
+    schedule = RestSchedule(rules: RestRules.load(from: config))
+    let restored = try Data(contentsOf: config)
+    expect(restored == Data(RestRules.defaultText.utf8), "Restore the complete UTF-8 template")
+    for (minute, lead) in [(15, 30), (28, 120), (45, 30), (57, 180)] {
+        check("2026-10-22T10:\(minute):00", "～休息眼睛喝水！～", Double(lead))
+    }
+    check("2026-10-22T12:28:00", nil)
+    check("2026-10-22T12:29:00", "～～吃饭吃饭！～～", 60)
+    check("2026-10-22T21:29:00", nil)
+    check("2026-10-22T21:29:30", "～～下班下班！～～", 30)
+}
 
 var releases = 0
 var contextRequests = 0
@@ -78,12 +129,12 @@ expect(!capture.capture(), "Missing context is reported as failure")
 expect(capture.context == nil && releases == 1, "Missing context immediately releases displays")
 capture.release()
 expect(releases == 1, "Rollback does not cause duplicate release")
-var retrySchedule = RestSchedule()
-expect(retrySchedule.durationDue(at: start, calendar: calendar) == 30,
+var retrySchedule = RestSchedule(rules: rules)
+expect(retrySchedule.due(at: start, calendar: calendar)?.message == "短休",
        "Uncommitted capture attempt can retry")
 supplyContext = true
 expect(capture.capture(), "A failed attempt can recover")
-retrySchedule.begin(at: start, uptime: 100, duration: 30, calendar: calendar)
+retrySchedule.begin(rest, at: start, uptime: 100)
 expect(capture.isBlackoutEnabled, "Every new break starts black")
 capture.drawBackgrounds()
 for context in [bitmap, secondBitmap] {
@@ -95,7 +146,7 @@ for context in [bitmap, secondBitmap] {
     expect(pixelBytes(context) == [0, 0, 0, 0], "Esc clears every screen to transparent")
 }
 expect(capture.context != nil && releases == 1, "Esc preserves exclusive capture")
-expect(retrySchedule.secondsRemaining(at: 110) == 20, "Esc preserves the countdown deadline")
+expect(retrySchedule.secondsRemaining(at: 104) == 2, "Esc preserves the countdown deadline")
 expect(capture.capture() && acquisitions == 2, "Active capture is not acquired twice")
 expect(!capture.isBlackoutEnabled, "Repeated capture and redraw do not re-enable black in the same break")
 capture.drawBackgrounds()
